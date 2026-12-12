@@ -14,7 +14,7 @@ const demoData = {
     { id: 'm6', name: 'Samuel Kavita', member_no: 'KSS-0219', phone: '+254 728 990 356', shares: 160, savings: 128500, status: 'Active' },
   ],
   employees: [
-    { id: 'e1', name: 'Jane Mutua', role: 'General Manager', department: 'Management', phone: '+254 722 145 670', status: 'Active' },
+    { id: 'e1', name: 'Robert Wanjama', role: 'General Manager', department: 'Management', phone: '+254 722 145 670', status: 'Active' },
     { id: 'e2', name: 'Daniel Muthama', role: 'Credit Officer', department: 'Lending', phone: '+254 713 640 882', status: 'Active' },
     { id: 'e3', name: 'Beatrice Kavindu', role: 'Member Services', department: 'Operations', phone: '+254 729 443 108', status: 'Active' },
     { id: 'e4', name: 'Peter Munyao', role: 'Board Chairperson', department: 'Board', phone: '+254 721 903 326', status: 'Active' },

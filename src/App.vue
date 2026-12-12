@@ -19,7 +19,7 @@ const config = {
 }
 const section = ref('overview'), records = ref({}), loading = ref(true), query = ref(''), error = ref('')
 const modal = ref(false), editing = ref(null), form = ref({}), mobileOpen = ref(false)
-const session = ref(null), email = ref(''), password = ref(''), authError = ref(''), authBusy = ref(false)
+const session = ref(null), email = ref(''), password = ref(''), fullName = ref(''), authError = ref(''), authNotice = ref(''), authMode = ref('signin'), authBusy = ref(false), staffStatus = ref(null)
 const configured = Boolean(supabase)
 const current = computed(() => config[section.value])
 const currentNav = computed(() => nav.find(([id]) => id === section.value))
@@ -73,14 +73,42 @@ async function remove(row) {
   try { await deleteRecord(current.value.table, row.id); await load() }
   catch (issue) { error.value = issue.message || 'Could not delete this record.' }
 }
-async function signIn() {
-  authBusy.value = true; authError.value = ''
-  const { data, error: issue } = await supabase.auth.signInWithPassword({ email: email.value, password: password.value })
-  if (issue) authError.value = issue.message
-  else { session.value = data.session; await load() }
-  authBusy.value = false
+async function checkStaffAccess(user) {
+  const { data, error: issue } = await supabase.from('staff_profiles').select('status').eq('user_id', user.id).maybeSingle()
+  if (issue || !data) {
+    staffStatus.value = 'setup'
+    authError.value = 'Staff access is not configured yet. Ask an administrator to finish the Supabase setup.'
+    return
+  }
+  staffStatus.value = data.status
+  if (data.status === 'active') await load()
 }
-async function signOut() { await supabase.auth.signOut(); session.value = null }
+async function signIn() {
+  authBusy.value = true; authError.value = ''; authNotice.value = ''
+  try {
+    const { data, error: issue } = await supabase.auth.signInWithPassword({ email: email.value.trim(), password: password.value })
+    if (issue) throw issue
+    session.value = data.session
+    if (data.session) await checkStaffAccess(data.user)
+  } catch (issue) { authError.value = issue.message || 'Could not sign in.' }
+  finally { authBusy.value = false }
+}
+async function requestAccess() {
+  authBusy.value = true; authError.value = ''; authNotice.value = ''
+  try {
+    const { data, error: issue } = await supabase.auth.signUp({
+      email: email.value.trim(),
+      password: password.value,
+      options: { data: { full_name: fullName.value.trim() } },
+    })
+    if (issue) throw issue
+    authNotice.value = 'Check your email to confirm your address. An administrator must approve your staff access.'
+    authMode.value = 'signin'
+    if (data.session) { session.value = data.session; staffStatus.value = 'pending' }
+  } catch (issue) { authError.value = issue.message || 'Could not request access.' }
+  finally { authBusy.value = false }
+}
+async function signOut() { await supabase.auth.signOut(); session.value = null; staffStatus.value = null }
 function exportCsv() {
   const values = [current.value.cols.map(([, label]) => label), ...rows.value.map((row) => current.value.cols.map(([key]) => String(row[key] ?? '').replaceAll('"', '""')))]
   const csv = values.map((line) => line.map((value) => `"${value}"`).join(',')).join('\n')
@@ -89,15 +117,44 @@ function exportCsv() {
 onMounted(async () => {
   if (supabase) {
     const { data } = await supabase.auth.getSession(); session.value = data.session
-    subscribeToAuth((_session) => { session.value = _session })
+    subscribeToAuth((_session) => { session.value = _session; if (!_session) staffStatus.value = null })
     if (!session.value) { loading.value = false; return }
+    await checkStaffAccess(session.value.user)
+    return
   }
   await load()
 })
 </script>
 
 <template>
-  <main v-if="configured && !session" class="auth-shell"><section class="auth-panel"><a class="brand-lockup" href="#"><span class="brand-mark"><Activity :size="19" /></span><span><strong>kitui soko</strong><small>SACCO OPERATIONS</small></span></a><p class="eyebrow">SECURE STAFF ACCESS</p><h1>Welcome back.</h1><p class="auth-copy">Sign in to manage your cooperative workspace.</p><form class="auth-form" @submit.prevent="signIn"><label>Email address<input v-model="email" type="email" autocomplete="username" required placeholder="you@organization.co.ke" /></label><label>Password<input v-model="password" type="password" autocomplete="current-password" required placeholder="Enter your password" /></label><p v-if="authError" class="inline-error">{{ authError }}</p><button class="button primary auth-submit" :disabled="authBusy"><ShieldCheck :size="16" />{{ authBusy ? 'Signing in…' : 'Sign in securely' }}</button></form><div class="auth-foot"><ShieldCheck :size="14" />Protected by Supabase authentication</div></section><aside class="auth-side"><div><span>UKULIMA NI UTAJIRI</span><h2>Growing together,<br />one member at a time.</h2><p>Kitui County · Kenya</p></div></aside></main>
+  <main v-if="configured && (!session || staffStatus !== 'active')" class="auth-shell">
+    <section class="auth-panel">
+      <a class="brand-lockup" href="#"><span class="brand-mark"><Activity :size="19" /></span><span><strong>kitui soko</strong><small>SACCO OPERATIONS</small></span></a>
+      <template v-if="session">
+        <p class="eyebrow">STAFF ACCESS</p>
+        <h1>{{ staffStatus === 'pending' ? 'Request received.' : staffStatus === 'suspended' ? 'Access paused.' : 'Workspace setup needed.' }}</h1>
+        <p class="auth-copy">{{ staffStatus === 'pending' ? 'An administrator must approve your account before you can access SACCO records.' : staffStatus === 'suspended' ? 'Contact a SACCO administrator to review your access.' : 'Ask an administrator to finish the staff access setup in Supabase.' }}</p>
+        <p v-if="authError" class="inline-error">{{ authError }}</p>
+        <button class="button outline auth-submit" @click="signOut">Sign out</button>
+      </template>
+      <template v-else>
+        <p class="eyebrow">SECURE STAFF ACCESS</p>
+        <h1>{{ authMode === 'signup' ? 'Request access.' : 'Welcome back.' }}</h1>
+        <p class="auth-copy">{{ authMode === 'signup' ? 'Create a staff account. Access begins after administrator approval.' : 'Sign in to manage your cooperative workspace.' }}</p>
+        <form class="auth-form" @submit.prevent="authMode === 'signup' ? requestAccess() : signIn()">
+          <label v-if="authMode === 'signup'">Full name<input v-model="fullName" type="text" autocomplete="name" required /></label>
+          <label>Email address<input v-model="email" type="email" autocomplete="username" required placeholder="you@organization.co.ke" /></label>
+          <label>Password<input v-model="password" type="password" :autocomplete="authMode === 'signup' ? 'new-password' : 'current-password'" :minlength="authMode === 'signup' ? 8 : undefined" required :placeholder="authMode === 'signup' ? 'At least 8 characters' : 'Enter your password'" /></label>
+          <p v-if="authError" class="inline-error" role="alert">{{ authError }}</p>
+          <button class="button primary auth-submit" :disabled="authBusy"><ShieldCheck :size="16" />{{ authBusy ? 'Please wait…' : authMode === 'signup' ? 'Request staff access' : 'Sign in securely' }}</button>
+        </form>
+        <p v-if="authNotice" class="auth-notice" role="status">{{ authNotice }}</p>
+        <button class="auth-mode-toggle" type="button" @click="authMode = authMode === 'signup' ? 'signin' : 'signup'; authError = ''; authNotice = ''">{{ authMode === 'signup' ? 'Already have an account? Sign in' : 'New staff member? Request access' }}</button>
+        <div class="auth-foot"><ShieldCheck :size="14" />Protected by Supabase authentication</div>
+      </template>
+    </section>
+    <aside class="auth-side"><div><span>UKULIMA NI UTAJIRI</span><h2>Growing together,<br />one member at a time.</h2><p>Kitui County · Kenya</p></div></aside>
+  </main>
   <div v-else class="app-shell">
     <aside class="sidebar" :class="{ 'sidebar-open': mobileOpen }"><a class="brand-lockup" href="#" @click.prevent="select('overview')"><span class="brand-mark"><Activity :size="19" /></span><span><strong>kitui soko</strong><small>SACCO OPERATIONS</small></span></a><div class="workspace-switcher"><span class="workspace-avatar">KS</span><span class="workspace-name"><b>Kitui Soko Sacco</b><small>Kitui County, Kenya</small></span><ChevronDown :size="15" /></div><p class="nav-caption">WORKSPACE</p><nav class="main-nav" aria-label="Main navigation"><button v-for="[id, label, icon] in nav" :key="id" class="nav-item" :class="{ active: section === id }" @click="select(id)"><component :is="icon" :size="17" :stroke-width="1.8" /><span>{{ label }}</span><ChevronRight v-if="section === id" :size="14" class="nav-chevron" /></button></nav><div class="sidebar-spacer"></div><div class="sync-card"><span class="sync-icon"><Check :size="14" /></span><span><b>{{ configured ? 'Supabase connected' : 'Demo workspace' }}</b><small>{{ configured ? 'Secure cloud database' : 'Changes save on this device' }}</small></span></div><button class="profile-button" @click="configured ? signOut() : null"><span class="profile-avatar">{{ configured ? (session?.user?.email?.slice(0, 1).toUpperCase() || 'S') : 'JM' }}</span><span class="profile-name"><b>{{ configured ? session?.user?.email : 'Jane Mutua' }}</b><small>{{ configured ? 'Signed in' : 'SACCO administrator' }}</small></span><component :is="configured ? LogOut : Ellipsis" :size="17" /></button></aside>
     <section class="main-column"><header class="topbar"><button class="icon-button mobile-menu-button" aria-label="Toggle navigation" @click="mobileOpen = !mobileOpen"><Menu :size="19" /></button><div class="breadcrumbs"><span>Kitui Soko Sacco</span><ChevronRight :size="14" /><b>{{ currentNav?.[1] || 'Overview' }}</b></div><div class="topbar-actions"><span class="local-date"><CalendarDays :size="15" />{{ new Intl.DateTimeFormat('en-KE', { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date()) }}</span><button class="icon-button help-button" title="Help and support"><CircleHelp :size="17" /></button><span class="topbar-avatar">JM</span></div></header>

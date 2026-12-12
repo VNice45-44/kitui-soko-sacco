@@ -1,3 +1,73 @@
+create table if not exists public.staff_profiles (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  email text not null default '',
+  full_name text not null default '',
+  role text not null default 'staff' check (role in ('admin', 'staff')),
+  status text not null default 'pending' check (status in ('pending', 'active', 'suspended')),
+  approved_by uuid references auth.users (id) on delete set null,
+  approved_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.is_active_staff()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.staff_profiles
+    where user_id = (select auth.uid())
+      and status = 'active'
+  );
+$$;
+
+create or replace function public.is_active_staff_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.staff_profiles
+    where user_id = (select auth.uid())
+      and role = 'admin'
+      and status = 'active'
+  );
+$$;
+
+create or replace function public.handle_new_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.staff_profiles (user_id, email, full_name)
+  values (
+    new.id,
+    coalesce(new.email, ''),
+    coalesce(new.raw_user_meta_data ->> 'full_name', '')
+  )
+  on conflict (user_id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created_staff_profile on auth.users;
+create trigger on_auth_user_created_staff_profile
+  after insert on auth.users
+  for each row execute function public.handle_new_auth_user();
+
+insert into public.staff_profiles (user_id, email, full_name)
+select id, coalesce(email, ''), coalesce(raw_user_meta_data ->> 'full_name', '')
+from auth.users
+on conflict (user_id) do nothing;
+
 create table if not exists public.members (
   id uuid primary key default gen_random_uuid(),
   name text not null,
@@ -64,24 +134,47 @@ create table if not exists public.contacts (
 );
 
 alter table public.members enable row level security;
+alter table public.staff_profiles enable row level security;
 alter table public.employees enable row level security;
 alter table public.loans enable row level security;
 alter table public.financial_entries enable row level security;
 alter table public.cleaning_logs enable row level security;
 alter table public.contacts enable row level security;
 
+drop policy if exists "authenticated users read own staff profile" on public.staff_profiles;
+create policy "authenticated users read own staff profile"
+  on public.staff_profiles for select to authenticated
+  using (user_id = (select auth.uid()) or (select public.is_active_staff_admin()));
+drop policy if exists "active admins update staff profiles" on public.staff_profiles;
+create policy "active admins update staff profiles"
+  on public.staff_profiles for update to authenticated
+  using ((select public.is_active_staff_admin()))
+  with check ((select public.is_active_staff_admin()));
+grant select, update on public.staff_profiles to authenticated;
+
+revoke all on function public.is_active_staff() from public, anon;
+revoke all on function public.is_active_staff_admin() from public, anon;
+grant execute on function public.is_active_staff() to authenticated;
+grant execute on function public.is_active_staff_admin() to authenticated;
+
 drop policy if exists "authenticated users manage members" on public.members;
-create policy "authenticated users manage members" on public.members for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage members" on public.members;
+create policy "active staff manage members" on public.members for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 drop policy if exists "authenticated users manage employees" on public.employees;
-create policy "authenticated users manage employees" on public.employees for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage employees" on public.employees;
+create policy "active staff manage employees" on public.employees for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 drop policy if exists "authenticated users manage loans" on public.loans;
-create policy "authenticated users manage loans" on public.loans for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage loans" on public.loans;
+create policy "active staff manage loans" on public.loans for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 drop policy if exists "authenticated users manage financial entries" on public.financial_entries;
-create policy "authenticated users manage financial entries" on public.financial_entries for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage financial entries" on public.financial_entries;
+create policy "active staff manage financial entries" on public.financial_entries for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 drop policy if exists "authenticated users manage cleaning logs" on public.cleaning_logs;
-create policy "authenticated users manage cleaning logs" on public.cleaning_logs for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage cleaning logs" on public.cleaning_logs;
+create policy "active staff manage cleaning logs" on public.cleaning_logs for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 drop policy if exists "authenticated users manage contacts" on public.contacts;
-create policy "authenticated users manage contacts" on public.contacts for all to authenticated using (true) with check (true);
+drop policy if exists "active staff manage contacts" on public.contacts;
+create policy "active staff manage contacts" on public.contacts for all to authenticated using ((select public.is_active_staff())) with check ((select public.is_active_staff()));
 
 create index if not exists loans_due_date_idx on public.loans (due_date);
 create index if not exists financial_entries_date_idx on public.financial_entries (date desc);
