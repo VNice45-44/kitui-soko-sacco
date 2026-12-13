@@ -14,7 +14,7 @@ Without Supabase credentials the app opens in demo mode. Records are seeded on f
 ## Supabase setup
 
 1. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in `.env.local` locally and in the matching Vercel deployment environment. Use the URL and publishable/anon key from the same Supabase project.
-2. Verify that project is active, then run [`supabase/schema.sql`](supabase/schema.sql) in that project's SQL Editor. The script creates the staff approval table and replaces the old authenticated-user policies.
+2. Verify that project is active and that the URL/key in the app target it, then run [`supabase/schema.sql`](supabase/schema.sql) in that project's SQL Editor. The script creates the staff approval table, grants CRUD to `authenticated` only, and replaces the old broad policies with active-staff policies.
 3. Existing Auth users are added as pending staff. Promote only the known administrator account for the initial setup, replacing the email below:
 
 	 ```sql

@@ -141,6 +141,12 @@ alter table public.financial_entries enable row level security;
 alter table public.cleaning_logs enable row level security;
 alter table public.contacts enable row level security;
 
+grant usage on schema public to authenticated;
+revoke all on table public.staff_profiles from anon, public;
+revoke all on table public.members, public.employees, public.loans, public.financial_entries, public.cleaning_logs, public.contacts from anon, public;
+grant select, update on table public.staff_profiles to authenticated;
+grant select, insert, update, delete on table public.members, public.employees, public.loans, public.financial_entries, public.cleaning_logs, public.contacts to authenticated;
+
 drop policy if exists "authenticated users read own staff profile" on public.staff_profiles;
 create policy "authenticated users read own staff profile"
   on public.staff_profiles for select to authenticated
@@ -150,8 +156,6 @@ create policy "active admins update staff profiles"
   on public.staff_profiles for update to authenticated
   using ((select public.is_active_staff_admin()))
   with check ((select public.is_active_staff_admin()));
-grant select, update on public.staff_profiles to authenticated;
-
 revoke all on function public.is_active_staff() from public, anon;
 revoke all on function public.is_active_staff_admin() from public, anon;
 grant execute on function public.is_active_staff() to authenticated;
