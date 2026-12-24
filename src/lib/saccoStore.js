@@ -50,7 +50,7 @@ const demoData = {
     { id: 'u1', name: 'FoFo', unit_type: 'Existing operating business', location: 'Mombasa, Coast', status: 'Active', notes: 'Existing 3D-printing operation managed as a SACCO asset and operating unit; not a new company.' },
   ],
   assets: [
-    { id: 'as1', name: 'FoFo 3D printing operation', asset_type: 'Operating unit', managed_unit: 'FoFo', location: 'Mombasa, Coast', purchase_cost: 0, current_value: 0, status: 'Under valuation' },
+    { id: 'as1', name: 'FoFo 3D printing operation', asset_type: 'Operating unit', managed_unit: 'FoFo', location: 'Mombasa, Coast', purchase_cost: 0, current_value: 1500000, status: 'Under valuation' },
   ],
   unit_cashflows: [],
   loan_products: [],
@@ -58,11 +58,15 @@ const demoData = {
   guarantees: [],
   loan_installments: [],
   loan_repayments: [],
+  loan_repayment_reversals: [],
+  savings_transactions: [],
   cash_accounts: [
     { id: 'ca1', name: 'SACCO operating cash', account_type: 'Bank', opening_balance: 0, status: 'Active' },
   ],
   cash_movements: [],
   attendance: [],
+  attendance_corrections: [],
+  attendance_review_settings: [{ id: 1, missed_shift_threshold: 4, rolling_days: 30 }],
   staff_expenses: [],
   staff_profiles: [
     { user_id: 'demo-owner', email: 'owner@kitui-soko.demo', full_name: 'SACCO Owner', role: 'owner', status: 'active' },
@@ -80,6 +84,24 @@ function readLocal() {
     for (const [table, rows] of Object.entries(demoData)) {
       if (!Array.isArray(data[table])) data[table] = structuredClone(rows)
     }
+    if (!data.opening_savings_migrated) {
+      data.savings_transactions ||= []
+      for (const member of data.members || []) {
+        const reference = `OPENING:${member.member_no}`
+        if (Number(member.savings || 0) > 0 && !data.savings_transactions.some((item) => item.reference === reference)) {
+          data.savings_transactions.push({ id: crypto.randomUUID(), member_no: member.member_no, transaction_type: 'Opening balance', direction: 'In', amount: Number(member.savings), date: '2026-12-24', reference, description: 'Opening balance carried into the auditable savings ledger.' })
+        }
+      }
+      data.opening_savings_migrated = true
+    }
+    for (const attendance of data.attendance || []) {
+      if (!attendance.employee_id) {
+        const matches = (data.employees || []).filter((employee) => employee.name.trim().toLowerCase() === String(attendance.employee || '').trim().toLowerCase())
+        if (matches.length === 1) attendance.employee_id = matches[0].id
+      }
+    }
+    const fofoAsset = (data.assets || []).find((asset) => asset.id === 'as1' && asset.name === 'FoFo 3D printing operation' && Number(asset.current_value) === 0)
+    if (fofoAsset) fofoAsset.current_value = 1500000
     writeLocal(data)
     return data
   }
@@ -102,6 +124,17 @@ export async function getRecords(table) {
 
 export async function saveRecord(table, record) {
   if (supabase) {
+    if (!record.id && ['loan_repayments', 'savings_transactions'].includes(table)) {
+      const { data: existing, error: lookupError } = await supabase.from(table).select('*').eq('reference', record.reference).maybeSingle()
+      if (lookupError) throw lookupError
+      if (existing) {
+        const sameRequest = table === 'loan_repayments'
+          ? existing.loan_reference === record.loan_reference && String(existing.borrower).trim().toLowerCase() === String(record.borrower).trim().toLowerCase() && Number(existing.amount) === Number(record.amount) && existing.date === record.date
+          : existing.member_no === record.member_no && existing.transaction_type === record.transaction_type && existing.direction === record.direction && Number(existing.amount) === Number(record.amount) && existing.date === record.date
+        if (sameRequest) return
+        throw new Error('This transaction reference is already used for a different transaction.')
+      }
+    }
     const query = record.id || (table === 'staff_profiles' && record.user_id)
       ? supabase.from(table).update(record).eq(table === 'staff_profiles' ? 'user_id' : 'id', table === 'staff_profiles' ? record.user_id : record.id)
       : supabase.from(table).insert(record)
@@ -115,6 +148,17 @@ export async function saveRecord(table, record) {
   const next = { ...record, [key]: record[key] || crypto.randomUUID() }
   const index = rows.findIndex((row) => row[key] === next[key])
   const previous = index < 0 ? null : rows[index]
+
+  if (!record.id && ['loan_repayments', 'savings_transactions'].includes(table)) {
+    const existing = rows.find((item) => item.reference === next.reference)
+    if (existing) {
+      const sameRequest = table === 'loan_repayments'
+        ? existing.loan_reference === next.loan_reference && String(existing.borrower).trim().toLowerCase() === String(next.borrower).trim().toLowerCase() && Number(existing.amount) === Number(next.amount) && existing.date === next.date
+        : existing.member_no === next.member_no && existing.transaction_type === next.transaction_type && existing.direction === next.direction && Number(existing.amount) === Number(next.amount) && existing.date === next.date
+      if (sameRequest) return
+      throw new Error('This transaction reference is already used for a different transaction.')
+    }
+  }
 
   if ((table === 'cash_movements' || table === 'loan_repayments' || table === 'unit_cashflows') && previous) throw new Error('This financial record is append-only; post a correcting entry instead.')
   if (table === 'loan_installments') throw new Error('Repayment schedules are system-managed.')
@@ -146,9 +190,27 @@ export async function saveRecord(table, record) {
   }
 
   if (table === 'members' && previous) {
+    if ('savings' in next && Number(next.savings) !== Number(previous.savings)) throw new Error('Member savings are ledger-derived; post a savings transaction instead.')
+    next.savings = Number(previous.savings || 0)
     const committed = (data.guarantees || []).filter((item) => item.member_no === next.member_no && ['Accepted', 'Called'].includes(item.status)).reduce((sum, item) => sum + Number(item.amount || 0), 0)
     if (Number(next.savings) < committed) throw new Error('Member savings cannot be reduced below accepted guarantee commitments.')
     if (next.status !== 'Active' && committed > 0) throw new Error('A guarantor cannot become inactive while guaranteeing an unsettled loan.')
+  }
+
+  if (table === 'members' && !previous) next.savings = 0
+
+  if (table === 'savings_transactions') {
+    if (previous) throw new Error('Savings transactions are append-only; post a correcting transaction instead.')
+    if (!next.reference?.trim()) throw new Error('A unique transaction reference is required.')
+    if ((data.savings_transactions || []).some((item) => item.reference === next.reference)) throw new Error('This savings transaction reference has already been posted.')
+    const member = (data.members || []).find((item) => item.member_no === next.member_no)
+    if (!member) throw new Error('Savings transaction must reference a registered member.')
+    if (!['Deposit', 'Withdrawal', 'Adjustment', 'Opening balance', 'Loan overpayment'].includes(next.transaction_type)) throw new Error('Select a supported savings transaction type.')
+    if (!['In', 'Out'].includes(next.direction)) throw new Error('Select whether the transaction adds to or withdraws from savings.')
+    if (Number(next.amount) <= 0) throw new Error('Savings transaction amount must be greater than zero.')
+    const committed = (data.guarantees || []).filter((item) => item.member_no === next.member_no && ['Accepted', 'Called'].includes(item.status)).reduce((sum, item) => sum + Number(item.amount || 0), 0)
+    if (next.direction === 'Out' && Number(next.amount) > Number(member.savings || 0) - committed) throw new Error('Withdrawal would reduce available savings below active guarantor commitments.')
+    member.savings = Number(member.savings || 0) + (next.direction === 'In' ? 1 : -1) * Number(next.amount)
   }
 
   if (table === 'guarantees') {
@@ -215,31 +277,125 @@ export async function saveRecord(table, record) {
     if (next.interest_method === 'none' && Number(next.interest_rate) !== 0) throw new Error('No-interest products must have a 0% rate.')
   }
 
+  if (table === 'attendance_review_settings') {
+    if (!Number.isInteger(Number(next.missed_shift_threshold)) || Number(next.missed_shift_threshold) < 1 || Number(next.missed_shift_threshold) > 30 || !Number.isInteger(Number(next.rolling_days)) || Number(next.rolling_days) < 1 || Number(next.rolling_days) > 365) throw new Error('Review thresholds must be between 1–30 shifts and 1–365 days.')
+  }
+
+  if (!previous && ['loan_repayments', 'savings_transactions'].includes(table)) next.created_at ||= new Date().toISOString()
+
+  if (table === 'loan_repayment_reversals') {
+    const repayment = (data.loan_repayments || []).find((item) => item.id === next.repayment_id)
+    if (!repayment) throw new Error('Select an existing posted repayment.')
+    if (!next.reason?.trim()) throw new Error('A reason is required for a repayment reversal.')
+    next.created_at ||= new Date().toISOString()
+    if (!previous) {
+      if (next.status !== 'Pending' || (data.loan_repayment_reversals || []).some((item) => item.repayment_id === next.repayment_id && item.status !== 'Rejected')) throw new Error('This repayment already has an active reversal request or the request did not start as pending.')
+      next.loan_reference = repayment.loan_reference
+      next.requested_by = 'local-demo'
+    } else {
+      if (previous.status !== 'Pending' || !['Approved', 'Rejected'].includes(next.status) || previous.reason !== next.reason || previous.repayment_id !== next.repayment_id) throw new Error('Only a pending reversal request may receive an approval decision.')
+      if (next.status === 'Approved') {
+        const loan = (data.loan_applications || []).find((item) => item.loan_reference === repayment.loan_reference)
+        if (!loan) throw new Error('The loan application for this repayment is missing.')
+        const laterActive = (data.loan_repayments || []).some((item) => item.loan_reference === repayment.loan_reference && item.created_at > repayment.created_at && !(data.loan_repayment_reversals || []).some((reversal) => reversal.repayment_id === item.id && reversal.status === 'Approved'))
+        if (laterActive) throw new Error('Reverse repayments in reverse posting order; a newer payment is still active.')
+        if ((data.guarantees || []).some((item) => item.loan_reference === repayment.loan_reference && item.status === 'Released')) throw new Error('A repayment cannot be reversed after its loan guarantees have been released.')
+        const cashAccount = (data.cash_accounts || []).find((item) => item.name === loan?.cash_account)
+        const movements = (data.cash_movements || []).filter((item) => item.account_name === loan?.cash_account)
+        const balance = Number(cashAccount?.opening_balance || 0) + movements.reduce((sum, item) => sum + (item.direction === 'In' ? 1 : -1) * Number(item.amount || 0), 0)
+        if (!cashAccount || Number(repayment.amount) > balance) throw new Error(`Insufficient cash to reverse this repayment; KES ${balance.toLocaleString('en-KE')} is available.`)
+        if (Number(repayment.overpayment_to_savings || 0) > 0) {
+          const member = (data.members || []).find((item) => item.member_no === loan.member_no)
+          const committed = (data.guarantees || []).filter((item) => item.member_no === loan.member_no && ['Accepted', 'Called'].includes(item.status)).reduce((sum, item) => sum + Number(item.amount || 0), 0)
+          if (!member || Number(repayment.overpayment_to_savings) > Number(member.savings || 0) - committed) throw new Error('The repayment excess is no longer available in savings to reverse without breaching guarantee commitments.')
+          member.savings = Number(member.savings) - Number(repayment.overpayment_to_savings)
+          data.savings_transactions ||= []
+          data.savings_transactions.unshift({ id: crypto.randomUUID(), member_no: member.member_no, transaction_type: 'Adjustment', direction: 'Out', amount: Number(repayment.overpayment_to_savings), date: new Date().toISOString().slice(0, 10), reference: `REVERSAL:${next.id}:SAVINGS`, description: `Reverse excess savings credit from repayment ${repayment.reference}`, created_at: new Date().toISOString() })
+        }
+        data.cash_movements ||= []
+        data.cash_movements.unshift({ id: crypto.randomUUID(), account_name: loan.cash_account, direction: 'Out', category: 'Loan repayment reversal', description: `Reversal for repayment ${repayment.reference}`, amount: Number(repayment.amount), date: new Date().toISOString().slice(0, 10), reference: `REVERSAL:${next.id}` })
+        const installments = (data.loan_installments || []).filter((item) => item.loan_reference === repayment.loan_reference).sort((a, b) => a.installment_no - b.installment_no)
+        installments.forEach((item) => { item.principal_paid = 0; item.interest_paid = 0; item.status = 'Due' })
+        const product = (data.loan_products || []).find((item) => item.name === loan.product_name)
+        const payments = (data.loan_repayments || []).filter((item) => item.loan_reference === repayment.loan_reference && item.id !== repayment.id && !(data.loan_repayment_reversals || []).some((reversal) => reversal.repayment_id === item.id && reversal.status === 'Approved')).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+        for (const payment of payments) {
+          let remaining = Number(payment.amount)
+          for (const installment of installments) {
+            if (installment.due_date > payment.date && !product?.allow_advance_payments) break
+            const interest = Math.min(remaining, Number(installment.interest_due) - Number(installment.interest_paid))
+            remaining -= interest
+            const principal = Math.min(remaining, Number(installment.principal_due) - Number(installment.principal_paid))
+            remaining -= principal
+            installment.interest_paid += interest
+            installment.principal_paid += principal
+            if (interest || principal) installment.status = installment.interest_paid === Number(installment.interest_due) && installment.principal_paid === Number(installment.principal_due) ? 'Paid' : 'Partial'
+            if (!remaining) break
+          }
+        }
+        const unpaid = installments.filter((item) => Number(item.principal_paid) < Number(item.principal_due) || Number(item.interest_paid) < Number(item.interest_due))
+        loan.status = unpaid.length === 0 ? 'Cleared' : unpaid.some((item) => item.due_date < new Date().toISOString().slice(0, 10)) ? 'In arrears' : 'Current'
+        next.approved_by = 'local-demo'
+        next.approved_at = new Date().toISOString()
+      } else {
+        next.approved_by = 'local-demo'
+        next.approved_at = new Date().toISOString()
+      }
+    }
+  }
+
   if (table === 'loan_repayments') {
     if (Number(next.amount) <= 0) throw new Error('Repayment amount must be greater than zero.')
-    if (Number(next.amount) !== Number(next.principal_paid) + Number(next.interest_paid)) throw new Error('Repayment amount must equal principal plus interest allocations.')
-    const application = (data.loan_applications || []).find((item) => item.loan_reference === next.loan_reference && ['Disbursed', 'Current', 'In arrears'].includes(item.status))
+    if (!next.reference?.trim()) throw new Error('A unique receipt or transaction reference is required.')
+    if ((data.loan_repayments || []).some((item) => item.reference === next.reference)) throw new Error('This repayment reference has already been posted.')
+    const application = (data.loan_applications || []).find((item) => item.loan_reference === next.loan_reference && ['Disbursed', 'Current', 'In arrears', 'Cleared'].includes(item.status))
     if (!application || String(next.borrower).trim().toLowerCase() !== application.borrower.trim().toLowerCase()) throw new Error('Repayment requires a disbursed loan application and the matching borrower.')
     const installments = (data.loan_installments || []).filter((item) => item.loan_reference === next.loan_reference).sort((a, b) => a.installment_no - b.installment_no)
-    const principalOutstanding = installments.reduce((sum, item) => sum + Number(item.principal_due) - Number(item.principal_paid), 0)
-    const interestOutstanding = installments.reduce((sum, item) => sum + Number(item.interest_due) - Number(item.interest_paid), 0)
-    if (Number(next.principal_paid) > principalOutstanding || Number(next.interest_paid) > interestOutstanding) throw new Error('Repayment allocation exceeds remaining scheduled principal or interest.')
-    let principalLeft = Number(next.principal_paid)
-    let interestLeft = Number(next.interest_paid)
+    if (!installments.length) throw new Error('A repayment schedule must exist before a payment can be posted.')
+    const product = (data.loan_products || []).find((item) => item.name === application.product_name)
+    if (!product) throw new Error('The loan product policy is missing; repayment cannot be allocated.')
+    let remaining = Number(next.amount)
+    let principalPaid = 0
+    let interestPaid = 0
     for (const installment of installments) {
-      const principalDue = Math.min(principalLeft, Number(installment.principal_due) - Number(installment.principal_paid))
-      const interestDue = Math.min(interestLeft, Number(installment.interest_due) - Number(installment.interest_paid))
+      if (installment.due_date > next.date && !product.allow_advance_payments) break
+      const interestDue = Math.min(remaining, Number(installment.interest_due) - Number(installment.interest_paid))
+      remaining -= interestDue
+      interestPaid += interestDue
+      const principalDue = Math.min(remaining, Number(installment.principal_due) - Number(installment.principal_paid))
+      remaining -= principalDue
+      principalPaid += principalDue
       installment.principal_paid = Number(installment.principal_paid) + principalDue
       installment.interest_paid = Number(installment.interest_paid) + interestDue
       if (principalDue || interestDue) installment.status = installment.principal_paid === Number(installment.principal_due) && installment.interest_paid === Number(installment.interest_due) ? 'Paid' : 'Partial'
-      principalLeft -= principalDue
-      interestLeft -= interestDue
-      if (!principalLeft && !interestLeft) break
+      if (!remaining) break
     }
+    next.principal_paid = principalPaid
+    next.interest_paid = interestPaid
+    next.overpayment_to_savings = remaining
     const unpaid = installments.filter((item) => Number(item.principal_due) > Number(item.principal_paid) || Number(item.interest_due) > Number(item.interest_paid))
     application.status = unpaid.length === 0 ? 'Cleared' : unpaid.some((item) => item.due_date < new Date().toISOString().slice(0, 10)) ? 'In arrears' : 'Current'
     data.cash_movements ||= []
     data.cash_movements.unshift({ id: crypto.randomUUID(), account_name: application.cash_account, direction: 'In', category: 'Loan repayment', description: `Repayment for ${next.loan_reference}`, amount: Number(next.amount), date: next.date, reference: next.reference })
+    if (remaining > 0) {
+      const member = (data.members || []).find((item) => item.member_no === application.member_no)
+      if (!member) throw new Error('Borrower member record is missing; excess payment cannot be posted to savings.')
+      data.savings_transactions ||= []
+      data.savings_transactions.unshift({ id: crypto.randomUUID(), member_no: member.member_no, transaction_type: 'Loan overpayment', direction: 'In', amount: remaining, date: next.date, reference: `${next.reference}:SAVINGS`, description: `Excess from loan repayment ${next.reference}` })
+      member.savings = Number(member.savings || 0) + remaining
+    }
+  }
+
+  if (table === 'attendance' && previous && next.correction_reason?.trim()) {
+    data.attendance_corrections ||= []
+    data.attendance_corrections.unshift({
+      id: crypto.randomUUID(),
+      attendance_id: next.id,
+      corrected_by: 'local-demo',
+      reason: next.correction_reason.trim(),
+      before_state: structuredClone(previous),
+      after_state: structuredClone(next),
+      created_at: new Date().toISOString(),
+    })
   }
 
   if (index < 0) rows.unshift(next)
@@ -250,12 +406,14 @@ export async function saveRecord(table, record) {
 
 export async function deleteRecord(table, id) {
   if (['cash_movements', 'loan_repayments', 'loan_installments', 'unit_cashflows'].includes(table)) throw new Error('This financial record is system-managed or append-only.')
+  if (table === 'savings_transactions' || table === 'loan_repayment_reversals') throw new Error('This audit record cannot be deleted.')
   if (supabase) {
     const { error } = await supabase.from(table).delete().eq('id', id)
     if (error) throw error
     return
   }
   const data = readLocal()
+  if (table === 'members' && (data.savings_transactions || []).some((transaction) => transaction.member_no === (data.members || []).find((row) => row.id === id)?.member_no)) throw new Error('Member cannot be deleted while a savings ledger history exists.')
   if (table === 'cash_accounts' && (data.cash_movements || []).some((item) => item.account_name === (data.cash_accounts || []).find((row) => row.id === id)?.name)) throw new Error('Cash account cannot be deleted while it has movements.')
   if (table === 'members' && (data.guarantees || []).some((item) => ['Accepted', 'Called'].includes(item.status) && item.member_no === (data.members || []).find((row) => row.id === id)?.member_no)) throw new Error('Member cannot be deleted while guaranteeing an unsettled loan.')
   if (table === 'loan_applications') {
