@@ -18,6 +18,29 @@ create table if not exists public.attendance_review_settings (
   updated_at timestamptz not null default now(),
   created_at timestamptz not null default now()
 );
+create table if not exists public.internal_threads (
+  id uuid primary key default gen_random_uuid(),
+  subject text not null check (length(trim(subject)) between 1 and 180),
+  first_message text not null check (length(trim(first_message)) between 1 and 4000),
+  target_role text not null check (target_role in (
+    'owner', 'admin', 'general_manager', 'finance_officer', 'credit_officer',
+    'asset_manager', 'hr_officer', 'board_member', 'staff'
+  )),
+  created_by uuid not null references auth.users (id) on delete restrict,
+  created_by_name text not null default '',
+  created_by_role text not null,
+  status text not null default 'open' check (status in ('open', 'in_progress', 'resolved')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create table if not exists public.internal_thread_replies (
+  id uuid primary key default gen_random_uuid(),
+  thread_id uuid not null references public.internal_threads (id) on delete restrict,
+  sender_id uuid not null references auth.users (id) on delete restrict,
+  sender_name text not null default '',
+  message text not null check (length(trim(message)) between 1 and 4000),
+  created_at timestamptz not null default now()
+);
 insert into public.attendance_review_settings (id, missed_shift_threshold, rolling_days)
 values (1, 4, 30)
 on conflict (id) do nothing;
@@ -99,6 +122,118 @@ as $$
       and status = 'active'
   );
 $$;
+
+create or replace function public.is_active_staff_hr()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.staff_profiles
+    where user_id = (select auth.uid())
+      and role = 'hr_officer'
+      and status = 'active'
+  );
+$$;
+
+create or replace function public.stamp_internal_thread()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  profile public.staff_profiles%rowtype;
+begin
+  select * into profile from public.staff_profiles where user_id = (select auth.uid()) and status = 'active';
+  if not found then raise exception 'Active staff access is required.'; end if;
+  if tg_op = 'INSERT' then
+    new.created_by := profile.user_id;
+    new.created_by_name := profile.full_name;
+    new.created_by_role := profile.role;
+    new.status := 'open';
+    new.created_at := now();
+    new.updated_at := new.created_at;
+  else
+    if new.subject is distinct from old.subject
+      or new.first_message is distinct from old.first_message
+      or new.target_role is distinct from old.target_role
+      or new.created_by is distinct from old.created_by
+      or new.created_by_name is distinct from old.created_by_name
+      or new.created_by_role is distinct from old.created_by_role
+      or new.created_at is distinct from old.created_at then
+      raise exception 'Request details cannot be edited after submission.';
+    end if;
+    if new.status is distinct from old.status and profile.role not in ('owner', 'admin') and profile.role <> old.target_role then
+      raise exception 'Only the assigned team or an administrator can update request status.';
+    end if;
+    new.updated_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.stamp_internal_reply()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  select full_name into new.sender_name
+  from public.staff_profiles
+  where user_id = (select auth.uid()) and status = 'active';
+  if not found then raise exception 'Active staff access is required.'; end if;
+  new.sender_id := (select auth.uid());
+  new.created_at := now();
+  update public.internal_threads set updated_at = now() where id = new.thread_id;
+  return new;
+end;
+$$;
+
+create or replace function public.prevent_hr_profile_escalation()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select public.is_active_staff_hr()) then
+    if not (select public.is_active_staff_admin()) then
+    if new.user_id is distinct from old.user_id
+      or new.email is distinct from old.email
+      or new.full_name is distinct from old.full_name
+      or new.role is distinct from old.role
+      or new.status is distinct from old.status
+      or new.approved_by is distinct from old.approved_by
+      or new.approved_at is distinct from old.approved_at
+      or new.created_at is distinct from old.created_at then
+      raise exception 'HR may only link an existing employee profile.';
+    end if;
+    if new.employee_id is not null and not exists (
+      select 1 from public.employees employee
+      where employee.id = new.employee_id and employee.status = 'Active'
+    ) then
+      raise exception 'HR may only link an active employee record.';
+    end if;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists internal_threads_stamp on public.internal_threads;
+create trigger internal_threads_stamp before insert or update on public.internal_threads
+  for each row execute function public.stamp_internal_thread();
+drop trigger if exists internal_thread_replies_stamp on public.internal_thread_replies;
+create trigger internal_thread_replies_stamp before insert on public.internal_thread_replies
+  for each row execute function public.stamp_internal_reply();
+drop trigger if exists staff_profiles_prevent_hr_escalation on public.staff_profiles;
+create trigger staff_profiles_prevent_hr_escalation before update on public.staff_profiles
+  for each row execute function public.prevent_hr_profile_escalation();
 
 create or replace function public.handle_new_auth_user()
 returns trigger
@@ -1573,12 +1708,17 @@ alter table public.attendance enable row level security;
 alter table public.attendance_corrections enable row level security;
 alter table public.attendance_review_settings enable row level security;
 alter table public.staff_expenses enable row level security;
+alter table public.internal_threads enable row level security;
+alter table public.internal_thread_replies enable row level security;
 
 grant usage on schema public to authenticated;
 revoke all on table public.staff_profiles from anon, public;
+revoke all on table public.internal_threads, public.internal_thread_replies from anon, public;
 revoke all on table public.members, public.employees, public.loans, public.financial_entries, public.cleaning_logs, public.contacts from anon, public;
 revoke all on table public.savings_transactions, public.managed_units, public.assets, public.unit_cashflows, public.loan_products, public.loan_applications, public.guarantees, public.loan_installments, public.loan_repayments, public.loan_repayment_reversals, public.cash_accounts, public.cash_movements, public.attendance, public.attendance_corrections, public.attendance_review_settings, public.staff_expenses from anon, public;
 grant select, update on table public.staff_profiles to authenticated;
+grant select, insert, update on table public.internal_threads to authenticated;
+grant select, insert on table public.internal_thread_replies to authenticated;
 grant select, insert, update, delete on table public.members, public.savings_transactions, public.employees, public.loans, public.financial_entries, public.cleaning_logs, public.contacts, public.managed_units, public.assets, public.unit_cashflows, public.loan_products, public.loan_applications, public.guarantees, public.loan_repayments, public.loan_repayment_reversals, public.cash_accounts, public.cash_movements, public.attendance, public.attendance_review_settings, public.staff_expenses to authenticated;
 grant select on table public.attendance_corrections to authenticated;
 grant select on table public.loan_installments to authenticated;
@@ -1586,12 +1726,85 @@ grant select on table public.loan_installments to authenticated;
 drop policy if exists "authenticated users read own staff profile" on public.staff_profiles;
 create policy "authenticated users read own staff profile"
   on public.staff_profiles for select to authenticated
-  using (user_id = (select auth.uid()) or (select public.is_active_staff_admin()));
+  using (
+    user_id = (select auth.uid())
+    or (select public.is_active_staff_admin())
+    or (select public.is_active_staff_hr())
+  );
 drop policy if exists "active admins update staff profiles" on public.staff_profiles;
 create policy "active admins update staff profiles"
   on public.staff_profiles for update to authenticated
   using ((select public.is_active_staff_admin()))
   with check ((select public.is_active_staff_admin()));
+drop policy if exists "active HR links employee profiles" on public.staff_profiles;
+create policy "active HR links employee profiles"
+  on public.staff_profiles for update to authenticated
+  using (
+    (select public.is_active_staff_hr())
+  )
+  with check (
+    (select public.is_active_staff_hr())
+  );
+drop policy if exists internal_threads_participant_read on public.internal_threads;
+create policy internal_threads_participant_read on public.internal_threads
+  for select to authenticated using (
+    exists (
+      select 1 from public.staff_profiles actor
+      where actor.user_id = (select auth.uid())
+        and actor.status = 'active'
+        and (
+          actor.role in ('owner', 'admin')
+          or actor.role = internal_threads.target_role
+          or internal_threads.created_by = actor.user_id
+        )
+    )
+  );
+drop policy if exists internal_threads_active_create on public.internal_threads;
+create policy internal_threads_active_create on public.internal_threads
+  for insert to authenticated with check (
+    created_by = (select auth.uid())
+    and (select public.is_active_staff())
+  );
+drop policy if exists internal_threads_assigned_update on public.internal_threads;
+create policy internal_threads_assigned_update on public.internal_threads
+  for update to authenticated using (
+    exists (
+      select 1 from public.staff_profiles actor
+      where actor.user_id = (select auth.uid())
+        and actor.status = 'active'
+        and (
+          actor.role in ('owner', 'admin')
+          or actor.role = internal_threads.target_role
+        )
+    )
+  ) with check (
+    exists (
+      select 1 from public.staff_profiles actor
+      where actor.user_id = (select auth.uid())
+        and actor.status = 'active'
+        and (
+          actor.role in ('owner', 'admin')
+          or actor.role = internal_threads.target_role
+        )
+    )
+  );
+drop policy if exists internal_thread_replies_participant_read on public.internal_thread_replies;
+create policy internal_thread_replies_participant_read on public.internal_thread_replies
+  for select to authenticated using (
+    exists (
+      select 1 from public.internal_threads thread
+      where thread.id = internal_thread_replies.thread_id
+    )
+  );
+drop policy if exists internal_thread_replies_participant_create on public.internal_thread_replies;
+create policy internal_thread_replies_participant_create on public.internal_thread_replies
+  for insert to authenticated with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1 from public.internal_threads thread
+      where thread.id = internal_thread_replies.thread_id
+    )
+  );
 drop policy if exists attendance_self_read on public.attendance;
 create policy attendance_self_read on public.attendance
   for select to authenticated
@@ -1631,9 +1844,11 @@ create policy attendance_self_update on public.attendance
   );
 revoke all on function public.is_active_staff() from public, anon;
 revoke all on function public.is_active_staff_admin() from public, anon;
+revoke all on function public.is_active_staff_hr() from public, anon;
 revoke all on function public.has_workspace_permission(text, text) from public, anon;
 grant execute on function public.is_active_staff() to authenticated;
 grant execute on function public.is_active_staff_admin() to authenticated;
+grant execute on function public.is_active_staff_hr() to authenticated;
 grant execute on function public.has_workspace_permission(text, text) to authenticated;
 
 drop policy if exists "authenticated users manage members" on public.members;
